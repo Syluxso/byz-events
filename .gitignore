@@ -1,0 +1,6 @@
+/byz-events
+/byz-events.exe
+*.exe
+*.test
+.idea/
+.vscode/
