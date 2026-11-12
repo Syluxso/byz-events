@@ -4,244 +4,181 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"log/slog"
 	"net/http"
-	"os"
-	"os/signal"
 	"strconv"
-	"strings"
-	"syscall"
 	"time"
 
-	"github.com/MicahParks/keyfunc/v3"
+	"github.com/Syluxso/byz-platform/config"
+	"github.com/Syluxso/byz-platform/httpx"
+	"github.com/Syluxso/byz-platform/iam"
+	"github.com/Syluxso/byz-platform/obs"
+	"github.com/Syluxso/byz-platform/shutdown"
 )
 
-func env(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
+const serviceName = "byz-events"
+
+// app holds the Kafka control plane's dependencies. main builds it from the
+// environment; tests build it against an in-process broker.
+type app struct {
+	ka       *KafkaAdmin
+	verifier *iam.Verifier
+	logBuf   *obs.Buffer
 }
 
 func main() {
-	port := env("PORT", "8088")
-	bind := env("BIND", "0.0.0.0")
-	bootstrap := env("KAFKA_BOOTSTRAP", "127.0.0.1:9092")
-	jwksURL := env("IAM_JWKS_URL", "https://iam.byzantineapp.dev/.well-known/jwks.json")
+	logger, logBuf := obs.New(serviceName, obs.Options{})
+	cfg := config.Load(serviceName, config.Service{Port: "8088"})
+	ctx0 := context.Background()
 
-	brokers := splitCSV(bootstrap)
-	ka, err := NewKafkaAdmin(brokers)
+	ka, err := NewKafkaAdmin(cfg.KafkaBrokers)
 	if err != nil {
 		log.Fatalf("kafka: %v", err)
 	}
-	defer ka.Close()
-
-	logs := NewLogBuffer()
-	logs.Add("INFO", "byz-events", "starting byz-events (Go Kafka control plane)", nil)
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
-	jwks, err := keyfunc.NewDefaultCtx(ctx, []string{jwksURL})
+	verifier, err := iam.NewVerifier(ctx0, iam.Options{
+		JWKSURL:  cfg.JWKSURL,
+		Issuers:  cfg.Issuers,
+		Audience: cfg.Audience,
+		Realm:    serviceName,
+		OnReject: obs.AuthRejected(serviceName),
+	})
 	if err != nil {
 		log.Fatalf("jwks: %v", err)
 	}
 
+	a := &app{ka: ka, verifier: verifier, logBuf: logBuf}
+	handler := httpx.Chain(a.routes(verifier.FromRequest),
+		httpx.RequestID,
+		httpx.CORS(corsOptions),
+		obs.HTTPMetrics(serviceName),
+		obs.RequestLogger(logger),
+	)
+	log.Printf("%s listening on http://%s brokers=%v jwks=%s", serviceName, cfg.Addr(), cfg.KafkaBrokers, cfg.JWKSURL)
+	srv := &http.Server{Addr: cfg.Addr(), Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	if err := shutdown.Run(ctx0, srv, func(context.Context) error { ka.Close(); return nil }); err != nil {
+		log.Fatalf("shutdown: %v", err)
+	}
+}
+
+// corsOptions keeps what this service allowed before: any header, the full
+// method list. Origin is reflected rather than "*", which browsers treat the
+// same for requests without credentials.
+var corsOptions = httpx.CORSOptions{
+	AllowMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+	AllowHeaders: []string{"*"},
+}
+
+// routes keeps the HTTP contract the Admin UI already uses. auth is the
+// bearer middleware; every /api/v1 route requires a valid IAM token and, as
+// before, nothing more (Admin operators carry an organisation anyway).
+func (a *app) routes(auth httpx.Middleware) *http.ServeMux {
 	mux := http.NewServeMux()
 
-	// Admin health catalog hits Spring-style actuator.
-	mux.HandleFunc("/actuator/health", withCORS(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "UP"})
-	}))
-	mux.HandleFunc("/healthz", withCORS(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "UP"})
-	}))
-
-	auth := func(h http.HandlerFunc) http.HandlerFunc { return withCORS(withJWT(jwks, h)) }
-
-	mux.HandleFunc("/api/v1/topics", auth(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			list, err := ka.ListTopics(r.Context())
-			if err != nil {
-				logs.Add("WARN", "topics", err.Error(), nil)
-				writeErr(w, wrapBadGateway("Failed to list topics", err))
-				return
-			}
-			writeJSON(w, http.StatusOK, list)
-		case http.MethodPost:
-			var req CreateTopicRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				writeProblem(w, http.StatusBadRequest, "Bad Request", "invalid JSON body")
-				return
-			}
-			detail, err := ka.CreateTopic(r.Context(), req)
-			if err != nil {
-				logs.Add("WARN", "topics", err.Error(), nil)
-				writeErr(w, err)
-				return
-			}
-			writeJSON(w, http.StatusCreated, detail)
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	}))
-
-	mux.HandleFunc("/api/v1/topics/bootstrap", auth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+	// Admin health catalog hits Spring-style actuator; keep it static.
+	mux.HandleFunc("GET /actuator/health", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "UP"})
+	})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "UP"})
+	})
+	// Readiness reaches the broker, which liveness never did.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.ka.Ping(r.Context()); err != nil {
+			httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "DOWN", "detail": "kafka: " + err.Error()})
 			return
 		}
-		resp, err := ka.BootstrapPlatformTopics(r.Context())
+		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "UP"})
+	})
+	mux.Handle("GET /metrics", obs.Metrics())
+
+	protected := func(h http.HandlerFunc) http.Handler { return auth(h) }
+
+	mux.Handle("GET /api/v1/topics", protected(func(w http.ResponseWriter, r *http.Request) {
+		list, err := a.ka.ListTopics(r.Context())
 		if err != nil {
-			logs.Add("WARN", "bootstrap", err.Error(), nil)
+			a.warn("topics", err)
+			writeErr(w, wrapBadGateway("Failed to list topics", err))
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, list)
+	}))
+	mux.Handle("POST /api/v1/topics", protected(func(w http.ResponseWriter, r *http.Request) {
+		var req CreateTopicRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			httpx.WriteProblem(w, http.StatusBadRequest, "events.invalid_json", "invalid JSON body")
+			return
+		}
+		detail, err := a.ka.CreateTopic(r.Context(), req)
+		if err != nil {
+			a.warn("topics", err)
+			writeErr(w, err)
+			return
+		}
+		httpx.WriteJSON(w, http.StatusCreated, detail)
+	}))
+	mux.Handle("POST /api/v1/topics/bootstrap", protected(func(w http.ResponseWriter, r *http.Request) {
+		resp, err := a.ka.BootstrapPlatformTopics(r.Context())
+		if err != nil {
+			a.warn("bootstrap", err)
 			writeErr(w, wrapBadGateway("Failed to bootstrap platform topics", err))
 			return
 		}
-		writeJSON(w, http.StatusOK, resp)
+		httpx.WriteJSON(w, http.StatusOK, resp)
 	}))
-
-	mux.HandleFunc("/api/v1/topics/", auth(func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/api/v1/topics/")
-		if path == "" || path == "bootstrap" {
+	mux.Handle("GET /api/v1/topics/{name}", protected(func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if name == "bootstrap" {
 			http.NotFound(w, r)
 			return
 		}
-
-		// /{name}/messages or /{name}
-		name := path
-		wantMessages := false
-		if strings.HasSuffix(path, "/messages") {
-			wantMessages = true
-			name = strings.TrimSuffix(path, "/messages")
-			name = strings.TrimSuffix(name, "/")
-		}
-		name = strings.Trim(name, "/")
-		if name == "" || strings.Contains(name, "/") {
-			http.NotFound(w, r)
-			return
-		}
-
-		if wantMessages {
-			if r.Method != http.MethodGet {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
-			var limitPtr *int
-			if v := r.URL.Query().Get("limit"); v != "" {
-				n, err := strconv.Atoi(v)
-				if err == nil {
-					limitPtr = &n
-				}
-			}
-			var partPtr *int
-			if v := r.URL.Query().Get("partition"); v != "" {
-				n, err := strconv.Atoi(v)
-				if err == nil {
-					partPtr = &n
-				}
-			}
-			resp, err := ka.PeekRecent(r.Context(), name, partPtr, limitPtr)
-			if err != nil {
-				logs.Add("WARN", "peek", err.Error(), nil)
-				writeErr(w, err)
-				return
-			}
-			writeJSON(w, http.StatusOK, resp)
-			return
-		}
-
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		detail, err := ka.GetTopic(r.Context(), name)
+		detail, err := a.ka.GetTopic(r.Context(), name)
 		if err != nil {
-			logs.Add("WARN", "topics", err.Error(), nil)
+			a.warn("topics", err)
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, detail)
+		httpx.WriteJSON(w, http.StatusOK, detail)
 	}))
-
-	mux.HandleFunc("/api/v1/consumer-groups", auth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
+	mux.Handle("GET /api/v1/topics/{name}/messages", protected(func(w http.ResponseWriter, r *http.Request) {
+		var limitPtr, partPtr *int
+		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
+			limitPtr = &n
+		}
+		if n, err := strconv.Atoi(r.URL.Query().Get("partition")); err == nil {
+			partPtr = &n
+		}
+		resp, err := a.ka.PeekRecent(r.Context(), r.PathValue("name"), partPtr, limitPtr)
+		if err != nil {
+			a.warn("peek", err)
+			writeErr(w, err)
 			return
 		}
-		groups, err := ka.ListConsumerGroups(r.Context())
+		httpx.WriteJSON(w, http.StatusOK, resp)
+	}))
+	mux.Handle("GET /api/v1/consumer-groups", protected(func(w http.ResponseWriter, r *http.Request) {
+		groups, err := a.ka.ListConsumerGroups(r.Context())
 		if err != nil {
-			logs.Add("WARN", "groups", err.Error(), nil)
+			a.warn("groups", err)
 			writeErr(w, wrapBadGateway("Failed to list consumer groups", err))
 			return
 		}
-		writeJSON(w, http.StatusOK, groups)
+		httpx.WriteJSON(w, http.StatusOK, groups)
 	}))
-
-	mux.HandleFunc("/api/v1/consumer-groups/", auth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/consumer-groups/")
-		if !strings.HasSuffix(rest, "/lag") {
-			http.NotFound(w, r)
-			return
-		}
-		groupID := strings.TrimSuffix(rest, "/lag")
-		groupID = strings.Trim(groupID, "/")
-		if groupID == "" {
-			http.NotFound(w, r)
-			return
-		}
-		lag, err := ka.GetGroupLag(r.Context(), groupID)
+	mux.Handle("GET /api/v1/consumer-groups/{id}/lag", protected(func(w http.ResponseWriter, r *http.Request) {
+		lag, err := a.ka.GetGroupLag(r.Context(), r.PathValue("id"))
 		if err != nil {
-			logs.Add("WARN", "lag", err.Error(), nil)
+			a.warn("lag", err)
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, lag)
+		httpx.WriteJSON(w, http.StatusOK, lag)
 	}))
-
-	mux.HandleFunc("/api/v1/admin/logs", auth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		lines := 200
-		if v := r.URL.Query().Get("lines"); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				lines = n
-			}
-		}
-		level := r.URL.Query().Get("level")
-		writeJSON(w, http.StatusOK, logs.Tail(lines, level))
-	}))
-
-	addr := bind + ":" + port
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		log.Printf("byz-events listening on http://%s brokers=%s jwks=%s", addr, bootstrap, jwksURL)
-		logs.Add("INFO", "byz-events", "listening on "+addr, nil)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("http: %v", err)
-		}
-	}()
-
-	<-ctx.Done()
-	shutdown, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel2()
-	_ = srv.Shutdown(shutdown)
-	log.Printf("shutdown")
+	mux.Handle("GET /api/v1/admin/logs", protected(obs.LogsHandler(a.logBuf).ServeHTTP))
+	return mux
 }
 
-func splitCSV(s string) []string {
-	parts := strings.Split(s, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
+// warn records an operational warning under the sub-logger name the Admin
+// log viewer shows, as the old in-memory buffer did, and on stderr.
+func (a *app) warn(logger string, err error) {
+	slog.Warn(err.Error(), "logger", logger)
 }

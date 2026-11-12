@@ -35,6 +35,14 @@ func (k *KafkaAdmin) Close() {
 	k.client.Close()
 }
 
+// Ping asks the broker for metadata so readiness reflects real connectivity.
+func (k *KafkaAdmin) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, err := k.adm.BrokerMetadata(ctx)
+	return err
+}
+
 func (k *KafkaAdmin) ListTopics(ctx context.Context) ([]TopicSummary, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -95,7 +103,16 @@ func (k *KafkaAdmin) GetTopic(ctx context.Context, name string) (TopicDetail, er
 	}
 	d, ok := details[name]
 	if !ok || d.Err != nil {
-		return TopicDetail{}, errNotFound("Topic not found: " + name)
+		// A filtered metadata lookup can lag a just-created topic (and some
+		// brokers cache the negative answer per name). Confirm with the full
+		// listing before answering 404; this only costs a call on the miss path.
+		all, err := k.adm.ListTopics(ctx)
+		if err != nil {
+			return TopicDetail{}, fmt.Errorf("describe topic: %w", err)
+		}
+		if d, ok = all[name]; !ok || d.Err != nil {
+			return TopicDetail{}, errNotFound("Topic not found: " + name)
+		}
 	}
 
 	ends, err := k.adm.ListEndOffsets(ctx, name)
@@ -142,7 +159,12 @@ func (k *KafkaAdmin) CreateTopic(ctx context.Context, req CreateTopicRequest) (T
 		return TopicDetail{}, errBadRequest("name is required")
 	}
 
-	existing, err := k.adm.ListTopics(ctx, name)
+	// Existence check against the full listing rather than a filtered
+	// lookup: a filtered metadata query for a name that does not exist yet
+	// can leave a cached negative answer on some brokers, which then hides
+	// the topic from the read-back below. Creating topics is rare, so the
+	// full listing is cheap.
+	existing, err := k.adm.ListTopics(ctx)
 	if err != nil {
 		return TopicDetail{}, fmt.Errorf("list topics: %w", err)
 	}
@@ -178,9 +200,16 @@ func (k *KafkaAdmin) CreateTopic(ctx context.Context, req CreateTopicRequest) (T
 		return TopicDetail{}, fmt.Errorf("create topic: %w", res.Err)
 	}
 
-	// Brief wait for metadata
-	time.Sleep(200 * time.Millisecond)
-	return k.GetTopic(ctx, name)
+	// Metadata propagation is not instant; poll briefly instead of a fixed
+	// sleep so a slow controller does not turn a successful create into a 404.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		detail, err := k.GetTopic(ctx, name)
+		if err == nil || time.Now().After(deadline) || ctx.Err() != nil {
+			return detail, err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func (k *KafkaAdmin) BootstrapPlatformTopics(ctx context.Context) (BootstrapTopicsResponse, error) {

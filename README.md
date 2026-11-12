@@ -16,7 +16,9 @@ Same HTTP contracts Admin already uses (`events.byzantineapp.dev`):
 | GET | `/api/v1/admin/logs` | In-memory log tail (Admin Logs UI) |
 | GET | `/actuator/health` | Health (`{"status":"UP"}`) |
 
-Auth: Bearer IAM RS256 JWT (JWKS). CORS: `*`.
+Auth: Bearer IAM RS256 JWT (JWKS) via `byz-platform/iam`. CORS reflects the request origin, any header.
+
+Also on the platform: `GET /readyz` (broker metadata check), `GET /metrics` (Prometheus), JSON logs on stderr, and error bodies with a `code` field (`events.not_found`, `events.conflict`, ...).
 
 Event contracts (producers/consumers): keep using [`../events-service/docs/EVENTS.md`](../events-service/docs/EVENTS.md).
 

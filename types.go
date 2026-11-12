@@ -55,16 +55,5 @@ type TopicMessagesResponse struct {
 	Messages  []TopicMessage `json:"messages"`
 }
 
-type LogEntry struct {
-	Ts        string  `json:"ts"`
-	Level     string  `json:"level"`
-	Logger    string  `json:"logger"`
-	Message   string  `json:"message"`
-	Exception *string `json:"exception"`
-}
-
-type problem struct {
-	Title  string `json:"title"`
-	Detail string `json:"detail"`
-	Status int    `json:"status"`
-}
+// Log entries and problem JSON now come from byz-platform (obs.Entry and
+// httpx.Problem) with the same field names the Admin UI reads.
